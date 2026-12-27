@@ -6,6 +6,7 @@ from zarr.storage import LocalStore, ZipStore
 from zarr.codecs import BloscCodec, BloscShuffle, BloscCname
 import numpy as np
 # built-in
+import copy
 import re
 import logging
 from collections.abc import Sequence
@@ -519,6 +520,29 @@ class ArrayStorage:
             raise
         _logger.debug("get_attr: %r=%r", key, val)
         return val
+
+    def list_all_attrs(self) -> dict[str, Any]:
+        """Return a detached dictionary of all root group attributes.
+
+        Returns a deep copy of ``self.root.attrs`` with keys sorted
+        alphabetically so callers can inspect or display archive metadata
+        (both user-defined attributes and internal ``ArrayStorage`` block
+        metadata maps) without mutating the underlying store. Works in all
+        open modes, including read-only ``.zip`` archives.
+
+        Returns:
+          dict[str, Any]: A detached copy of all root group attributes sorted
+            by key.
+
+        Examples:
+          >>> with ArrayStorage("RIN_demo.zip", "r") as store:
+          ...     attrs = store.list_all_attrs()
+        """
+        try:
+            raw = self.root.attrs.asdict()
+        except Exception:
+            raw = dict(self.root.attrs)
+        return {k: copy.deepcopy(raw[k]) for k in sorted(raw)}
 
     def compress(
         self,
