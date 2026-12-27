@@ -23,6 +23,7 @@
 
 | Module | Frozen surface |
 | --- | --- |
+| `sawnergy` | `ArrayStorage` (root re-export alias of `sawnergy.sawnergy_util.ArrayStorage`); existing module exports |
 | `sawnergy.rin` | `RINBuilder`, `build_rin`; `CpptrajScript`; `run_cpptraj` |
 | `sawnergy.walks` | `Walker`, `walk`, `sample_walks`, resource lifetime; existing exports |
 | `sawnergy.embedding` | `Embedder`, `embed_frame`, `embed_all`, `align_frames`; `Visualizer`, `build_frame`, `savefig`, `close` |
@@ -232,6 +233,7 @@
 | `delete_block(named)` | Writable existing member | Remove member and all three metadata entries |
 | `add_attr(key,val)` | Writable; string key; JSON-compatible converted value | Set/replace root attribute |
 | `get_attr(key)` | Existing attribute | Stored JSON-compatible value |
+| `list_all_attrs()` | Open store | Detached deep-copied `dict[str, Any]` of all root attributes with sorted keys; read-only safe |
 
 **RAISES:** read-mode mutation (even empty) -> `RuntimeError`; missing member/attribute -> `KeyError`; non-array read/iteration -> `TypeError`; selection/serialization errors propagate. `step<=0` -> `ValueError("step must be positive")` on iteration, even empty/scalar.
 
