@@ -316,7 +316,7 @@ viz.build_frame(1, show=True)
 - **Time-aware walks**: Set `time_aware=True`, provide `stickiness` and `on_no_options` when calling `Walker.sample_walks`.
 - **Shared memory lifecycle**: Call `Walker.close()` (or use a context manager) to release shared-memory segments.
 - **PureML vs PyTorch**: Select the backend at call time with `model_base="pureml"|"torch"` (defaults to `"pureml"`) and pass optimizer / scheduler overrides through `model_kwargs`.
-- **ArrayStorage utilities**: Use `ArrayStorage` directly to peek into archives, append arrays, or manage metadata.
+- **ArrayStorage utilities**: Import `from sawnergy import ArrayStorage` (alias of `sawnergy.sawnergy_util.ArrayStorage`) to inspect archives (`list_blocks()`, `list_all_attrs()`, `read()`, `block_iter()`), append N-dimensional arrays, or manage metadata.
 
 ---
 

@@ -6,6 +6,7 @@ from zarr.storage import LocalStore, ZipStore
 from zarr.codecs import BloscCodec, BloscShuffle, BloscCname
 import numpy as np
 # built-in
+import copy
 import re
 import logging
 from collections.abc import Sequence
@@ -30,28 +31,39 @@ _logger = logging.getLogger(__name__)
 # *----------------------------------------------------*
 
 class ArrayStorage:
-    """A single-root-group Zarr v3 container with multiple arrays and metadata.
+    """A single-root-group Zarr v3 container for N-dimensional array blocks and metadata.
 
-    This wraps a root Zarr **group** (backed by a LocalStore `<name>.zarr`
-    or a read-only ZipStore `<name>.zip`). Each logical "block" is a Zarr
-    array with shape ``(N, *item_shape)`` where axis 0 is append-only.
-    Per-block metadata (chunk length, item shape, dtype) is kept in group attrs.
+    This wraps a root Zarr **group** backed by a writable ``LocalStore``
+    (``<name>.zarr``) or a read-only ``ZipStore`` (``<name>.zip``). It can be
+    imported from the package root as ``from sawnergy import ArrayStorage`` or
+    from ``sawnergy.sawnergy_util``.
+
+    Each logical "block" is a Zarr array with shape ``(N, *item_shape)`` where
+    axis 0 is append-only (commonly 3D in SAWNERGY archives, e.g.
+    ``(T, N, N)`` or ``(T, N, D)``, though any N-dimensional item shape is
+    supported). Per-block metadata (chunk length along axis 0, item shape, and
+    dtype) is tracked in the root group's attributes. Supports the context
+    manager protocol (``with ArrayStorage(...) as store:``).
     """
     def __init__(self, pth: Path | str, mode: str) -> None:
         """Initialize the storage and ensure a root group exists.
 
         Args:
-          pth: Base path. If it ends with ``.zip`` a read-only ZipStore is used;
-            otherwise a LocalStore at ``<pth>.zarr`` is used.
+          pth: Store path. If its suffix is exact lowercase ``.zip``, a
+            read-only ``ZipStore`` is opened at that path; otherwise the suffix
+            is replaced with ``.zarr`` and a ``LocalStore`` is used.
           mode: Zarr open mode: ``"r"``, ``"r+"``, ``"a"``, ``"w"``, or ``"w-"``.
-            ZipStore requires ``"r"``. LocalStore respects the requested mode;
-            read-only opens never initialize metadata. Failed initialization
-            attempts to close the store before propagating the original error.
+            ``ZipStore`` requires ``"r"``. ``LocalStore`` respects the requested
+            mode; read-only opens never create directories or initialize
+            metadata maps. Failed initialization attempts to close the store
+            before propagating the original error.
 
         Raises:
-          ValueError: If `pth` type or mode is invalid, or ZipStore mode is not ``"r"``.
-          FileNotFoundError: If a required existing store is missing.
-          TypeError: If the root object is an array instead of a group.
+          ValueError: If ``pth`` is not a ``str`` or ``Path``, ``mode`` is
+            invalid, or a ``.zip`` archive is opened with a mode other than ``"r"``.
+          FileNotFoundError: If a ``.zip`` archive does not exist, or a local
+            store is opened with ``"r"``/``"r+"`` and does not exist.
+          TypeError: If the root Zarr object is an array instead of a group.
         """
         _logger.info("ArrayStorage init: pth=%s mode=%s", pth, mode)
 
@@ -108,7 +120,12 @@ class ArrayStorage:
             raise
 
     def close(self) -> None:
-        """Close the underlying store if it supports closing."""
+        """Close the underlying store on a best-effort basis.
+
+        Closing errors are logged as warnings and suppressed. Prefer using
+        ``ArrayStorage`` as a context manager (``with ArrayStorage(...) as store:``)
+        so the store is always closed on exit.
+        """
         try:
             if hasattr(self, "store") and hasattr(self.store, "close"):
                 self.store.close()
@@ -260,7 +277,10 @@ class ArrayStorage:
     # --------- PUBLIC ----------
 
     def list_blocks(self) -> list[str]:
-        """Return sorted names of all Zarr arrays in the root group."""
+        """Return sorted names of all immediate Zarr arrays in the root group.
+
+        Does not recurse into nested subgroups.
+        """
         return sorted(name for name, arr in self.root.arrays())
 
     def write(
@@ -270,26 +290,35 @@ class ArrayStorage:
         *,
         arrays_per_chunk: int | None = None,
     ) -> None:
-        """Append arrays to a block.
+        """Append N-dimensional items along axis 0 of a block.
 
-        Appends a batch of arrays (all the same shape and dtype) to the Zarr array
-        named `to_block_named`. The array grows along axis 0; chunk length is
-        resolved per-block and stored in group attrs.
-        Validate and materialize the full batch and check block compatibility
-        before creating arrays or changing metadata. Storage I/O failures after
-        validation are not rolled back.
+        Appends a batch of items (all sharing the same shape and dtype) to the
+        Zarr array named ``to_block_named``. The block has shape
+        ``(N, *item_shape)`` and grows along axis 0; chunk length along axis 0
+        is resolved per block and recorded in root group attributes.
+
+        The full batch is validated and materialized, and block compatibility is
+        checked, before creating arrays or changing metadata. Passing an empty
+        batch is a no-op (after read-only mode validation). Storage I/O failures
+        after validation are not rolled back.
 
         Args:
-        these_arrays: A sequence of NumPy arrays **or** a stacked ndarray with
-            shape `(k, *item_shape)`. If a generic iterable is provided, it will be
+          these_arrays: A sequence of NumPy arrays **or** a stacked ndarray with
+            shape ``(k, *item_shape)``. If a generic iterable is provided, it is
             consumed into a list. All items must share the same shape and dtype.
-        to_block_named: Name of the target block (array) inside the root group.
-        arrays_per_chunk: Optional chunk length along axis 0. If unset and the
-            block is new, defaults to 10 with a warning.
+          to_block_named: Name of the target block (array) inside the root group.
+          arrays_per_chunk: Optional positive chunk length along axis 0. If
+            omitted for a new block, defaults to ``10`` with a ``RuntimeWarning``.
 
         Raises:
-        RuntimeError: If the storage is opened read-only.
-        ValueError: If any array's shape or dtype differs from the first element.
+          RuntimeError: If the storage is opened read-only, or if cached block
+            metadata or an existing array's axis-0 chunk length conflicts with
+            the provided arguments.
+          ValueError: If any item's shape or dtype differs from the first item,
+            the converted batch shape does not match ``(k, *item_shape)``, or
+            the resolved chunk length is not positive.
+          TypeError: If an existing root member with the same name is not a
+            non-scalar Zarr array with matching item shape and dtype.
         """
         if self.mode == "r":
             _logger.error("Write attempted in read-only mode")
@@ -333,22 +362,33 @@ class ArrayStorage:
         self,
         from_block_named: str,
         ids: int | slice | tuple[int] = None):
-        """Read rows from a block and return a NumPy array.
+        """Read items along axis 0 from an N-dimensional block as a NumPy copy.
+
+        SAWNERGY blocks store N-dimensional items stacked along axis 0 with
+        shape ``(N, *item_shape)`` (most commonly 3D, such as ``(T, N, N)`` or
+        ``(T, N, D)``). Indexing via ``ids`` selects along axis 0 while keeping
+        all trailing dimensions intact.
 
         Args:
           from_block_named: Name of the block (array) to read from.
-          ids: Row indices to select along axis 0. May be one of:
-            - ``None``: read the entire array;
-            - ``int``: a single row;
-            - ``slice``: a range of rows;
-            - ``tuple[int]``: explicit row indices (order preserved).
+          ids: Selector along axis 0. May be one of:
+            - ``None``: read the entire block with shape ``(N, *item_shape)``;
+            - ``int``: select a single item and drop axis 0, returning shape
+              ``(*item_shape,)``;
+            - ``slice``: select a range of items along axis 0, returning shape
+              ``(k, *item_shape)``;
+            - ``tuple[int]`` (or 1-D integer sequence/array): select explicit
+              axis-0 indices via orthogonal selection with order preserved,
+              returning shape ``(k, *item_shape)``.
 
         Returns:
-          A NumPy array containing the selected data (a copy).
+          A detached NumPy array containing the selected data in its stored
+          dtype (always a copy, safe to mutate).
 
         Raises:
           KeyError: If the named block does not exist.
           TypeError: If the named member is not a Zarr array.
+          IndexError: If any requested axis-0 index is out of bounds.
         """
         if from_block_named not in self.root:
             _logger.error("read(): block '%s' does not exist", from_block_named)
@@ -378,18 +418,24 @@ class ArrayStorage:
         from_block_named: str,
         *,
         step: int = 1) -> Iterator:
-        """Iterate over a block in chunks along axis 0.
+        """Iterate over an N-dimensional block in chunks along axis 0.
+
+        For a block with shape ``(N, *item_shape)``, yields consecutive slices
+        along axis 0 while preserving all trailing dimensions. Empty blocks
+        yield nothing; 0-D scalar arrays yield a single detached scalar ndarray.
 
         Args:
           from_block_named: Name of the block (array) to iterate over.
-          step: Positive number of rows per yielded chunk along axis 0.
+          step: Positive number of axis-0 items per yielded chunk.
 
         Yields:
-          NumPy arrays of shape ``(m, *item_shape)`` where ``m <= step`` for the
-          last chunk.
+          Detached NumPy array copies of shape ``(m, *item_shape)`` where
+          ``m == step`` for full chunks and ``m <= step`` for the final chunk
+          (or shape ``()`` for a 0-D scalar array).
 
         Raises:
-          ValueError: If step is zero or negative, including for empty blocks.
+          ValueError: If ``step`` is zero or negative, including for empty or
+            scalar blocks.
           KeyError: If the named block does not exist.
           TypeError: If the named member is not a Zarr array.
         """
@@ -418,7 +464,11 @@ class ArrayStorage:
             yield np.asarray(out, copy=True)
 
     def delete_block(self, named: str) -> None:
-        """Delete a block and remove its metadata entries.
+        """Delete a block and remove its entries from all three metadata maps.
+
+        Removes the array from ``self.root`` and pops ``named`` from
+        ``array_chunk_size_in_block``, ``array_shape_in_block``, and
+        ``array_dtype_in_block``.
 
         Args:
           named: Block (array) name to delete.
@@ -445,36 +495,37 @@ class ArrayStorage:
         _logger.debug("Removed metadata entries for '%s'", named)
 
     def add_attr(self, key: str, val: Any) -> None:
-        """
-        Attach JSON-serializable metadata to the root group's attributes.
+        """Attach JSON-serializable metadata to the root group's attributes.
 
-        Coerces common non-JSON types into JSON-safe forms before writing to
-        ``self.root.attrs``:
+        Coerces common non-JSON types at the top level only into JSON-safe forms
+        before writing to ``self.root.attrs`` (nested objects are not converted
+        recursively):
         * NumPy scalars → native Python scalars via ``.item()``
         * NumPy arrays → Python lists via ``.tolist()``
         * ``set``/``tuple`` → lists
         * ``datetime.datetime``/``datetime.date`` → ISO 8601 strings via ``.isoformat()``
 
         Args:
-        key (str): Attribute name to set on the root group.
-        val (Any): Value to store. If not JSON-serializable as provided, it will be
-            coerced using the rules above. Large blobs should not be stored as attrs.
+          key: Attribute name to set on the root group (replaces existing value).
+          val: Value to store. Top-level values are coerced using the rules
+            above; nested non-JSON values raise ``TypeError``. Large blobs
+            should not be stored as attributes.
 
         Raises:
-        RuntimeError: If the storage was opened in read-only mode (``mode == "r"``).
-        TypeError: If the coerced value is still not JSON-serializable by Zarr.
+          RuntimeError: If the storage was opened in read-only mode (``mode == "r"``).
+          TypeError: If the coerced value is still not JSON-serializable by Zarr.
 
         Examples:
-        >>> store = ArrayStorage("/tmp/demo", mode="w")
-        >>> store.add_attr("experiment", "run_3")
-        >>> store.add_attr("created_at", datetime.utcnow())
-        >>> store.add_attr("means", np.arange(3, dtype=np.float32))
-        >>> store.get_attr("experiment")
-        'run_3'
+          >>> store = ArrayStorage("/tmp/demo", mode="w")
+          >>> store.add_attr("experiment", "run_3")
+          >>> store.add_attr("created_at", datetime.now())
+          >>> store.add_attr("means", np.arange(3, dtype=np.float32))
+          >>> store.get_attr("experiment")
+          'run_3'
 
         Note:
-        If you distribute consolidated metadata, re-consolidate after changing attrs
-        so external readers can see the updates.
+          If you distribute consolidated metadata, re-consolidate after changing
+          attrs so external readers can see the updates.
         """
         if self.mode == "r":
             _logger.error("Write attempted in read-only mode")
@@ -501,16 +552,16 @@ class ArrayStorage:
             raise
 
     def get_attr(self, key: str):
-        """Return a root attribute by key.
+        """Return a root group attribute by key.
 
         Args:
-            key: Attribute name.
+          key: Attribute name.
 
         Returns:
-            The stored value as-is (JSON-safe form, e.g., lists/ISO strings).
+          The stored JSON-compatible value as-is (e.g., lists or ISO strings).
 
         Raises:
-            KeyError: If the attribute does not exist.
+          KeyError: If the attribute does not exist.
         """
         try:
             val = self.root.attrs[key]
@@ -520,36 +571,68 @@ class ArrayStorage:
         _logger.debug("get_attr: %r=%r", key, val)
         return val
 
+    def list_all_attrs(self) -> dict[str, Any]:
+        """Return a detached dictionary of all root group attributes.
+
+        Returns a deep copy of ``self.root.attrs`` with keys sorted
+        alphabetically so callers can inspect or display archive metadata
+        (both user-defined attributes and internal ``ArrayStorage`` block
+        metadata maps) without mutating the underlying store. Works in all
+        open modes, including read-only ``.zip`` archives.
+
+        Returns:
+          dict[str, Any]: A detached copy of all root group attributes sorted
+            by key.
+
+        Examples:
+          >>> with ArrayStorage("RIN_demo.zip", "r") as store:
+          ...     attrs = store.list_all_attrs()
+        """
+        try:
+            raw = self.root.attrs.asdict()
+        except Exception:
+            raw = dict(self.root.attrs)
+        return {k: copy.deepcopy(raw[k]) for k in sorted(raw)}
+
     def compress(
         self,
         into: str | Path | None = None,
         *,
         compression_level: int,
     ) -> str:
-        """Write a read-only ZipStore clone of the current store.
+        """Write a read-only ZipStore clone of the current local store.
 
-        Copies the single root group (its attrs and all child arrays with their
-        attrs) into a temporary sibling ZIP, then atomically replaces the
-        destination after the ZIP closes successfully. Failures before replacement
-        leave the destination unchanged and trigger temporary-file cleanup.
+        Copies the root group (its attrs and all immediate child arrays with
+        their attrs) one chunk-aligned slice at a time into a temporary sibling
+        ZIP, then atomically replaces the destination after the ZIP closes
+        successfully. Failures before replacement leave any existing destination
+        unchanged and attempt temporary-file cleanup.
 
         Args:
-        into: Optional destination. If a path ending with ``.zip``, that exact
-            file is created/overwritten. If a directory, the zip is created there
-            with ``<store>.zip``. If ``None``, uses ``<store>.zip`` next to the
-            local store.
-        compression_level: Blosc compression level to use for data chunks
-            (integer, 0-9). ``0`` disables compression (still writes with a Blosc
-            container); higher = more compression, slower writes.
+          into: Optional destination. If a path ending with ``.zip``
+            (case-insensitive), that exact file is created/overwritten. If a
+            directory, the zip is created there with ``<store>.zip``. If
+            ``None``, uses ``<store>.zip`` next to the local store. Parent
+            directories for explicit destinations are created as needed. Use a
+            lowercase ``.zip`` suffix if you plan to reopen the archive with
+            ``ArrayStorage``.
+          compression_level: Blosc compression level (integer, ``0``–``9``).
+            ``0`` disables compression (still writes within a Blosc container);
+            higher values trade write speed for smaller archives.
 
         Returns:
-        Path to the created ZipStore as a string.
+          Path to the created ZipStore as a string.
+
+        Raises:
+          ValueError: If ``compression_level`` is outside ``[0, 9]`` or cannot
+            be converted to ``int`` (e.g., non-numeric string).
+          TypeError: If ``compression_level`` cannot be passed to ``int()``.
 
         Notes:
-        * If the backend is already a ZipStore, this is a no-op (path returned).
-        * For Zarr v3, compressors are part of the *codecs pipeline*. Here we set
-            a single compressor (Blosc with Zstd) and rely on defaults for the
-            serializer; that's valid and interoperable. 
+          * If the backend is already a ``ZipStore``, this is a no-op and
+            returns the existing path without validating ``into`` or
+            ``compression_level``.
+          * Uses Blosc with Zstd and byte shuffle for Zarr v3 array chunks.
         """
         if isinstance(self.store, ZipStore):
             _logger.info("compress(): already a ZipStore; returning current path")
@@ -636,17 +719,30 @@ class ArrayStorage:
     @classmethod
     @contextmanager
     def compress_and_cleanup(cls, output_pth: str | Path, compression_level: int) -> Iterator[ArrayStorage]:
-        """
-        Create a temporary ArrayStorage, yield it for writes, then compress it into `output_pth`.
-        Compress only if the body succeeds. Always attempt to close the store
-        and delete its temporary directory. Cleanup errors do not replace an
-        active body or compression exception.
+        """Create a temporary ArrayStorage and compress it on clean exit.
+
+        Yields a writable temporary ``.zarr`` store. Only if the ``with`` block
+        exits without error is the store compressed to ``output_pth``. The
+        temporary store is always closed and its directory cleanup is attempted.
+        If cleanup fails during an active body or compression exception, the
+        cleanup error is logged and the original exception is preserved; if the
+        body and compression succeeded, a cleanup error propagates.
 
         Args:
-            output_pth: Destination .zip file or directory (delegated to `compress(into=...)`).
-            compression_level: Blosc compression level to use for data chunks
-                (integer, 0-9). ``0`` disables compression (still writes with a Blosc
-                container); higher = more compression, slower writes.
+          output_pth: Destination ``.zip`` file or directory (delegated to
+            ``compress(into=...)``).
+          compression_level: Blosc compression level (integer, ``0``–``9``).
+            ``0`` disables compression (still writes within a Blosc container);
+            higher values trade write speed for smaller archives.
+
+        Yields:
+          A writable temporary ``ArrayStorage`` backed by a ``LocalStore``.
+
+        Raises:
+          ValueError: Propagated from ``compress()`` if ``compression_level`` is
+            outside ``[0, 9]`` or invalid.
+          TypeError: Propagated from ``compress()`` if ``compression_level`` is
+            incompatible with ``int()``.
         """
         output_pth = Path(output_pth)
         _logger.info("compress_and_cleanup: creating temp store (suffix .zarr)")
