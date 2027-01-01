@@ -947,3 +947,68 @@ def test_context_exit_preserves_body_error_when_store_close_fails(tmp_path, monk
     assert calls == [True]
     assert "Ignoring error while closing store" in caplog.text
     storage.close()
+
+
+def test_array_storage_reexported_at_package_root():
+    import sawnergy
+
+    assert sawnergy.ArrayStorage is sawnergy_util.ArrayStorage
+    assert "ArrayStorage" in sawnergy.__all__
+
+
+def test_list_all_attrs_returns_sorted_detached_copy_for_local_and_zip(tmp_path):
+    import sawnergy
+
+    local_path = tmp_path / "attrs_demo"
+    zip_path = tmp_path / "attrs_demo.zip"
+    data = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    expected_keys = [
+        "a_key",
+        "array_chunk_size_in_block",
+        "array_dtype_in_block",
+        "array_shape_in_block",
+        "z_key",
+    ]
+
+    with sawnergy_util.ArrayStorage(local_path, "w") as storage:
+        storage.write(data, "BLOCK", arrays_per_chunk=2)
+        storage.add_attr("z_key", {"nested": [1, 2]})
+        storage.add_attr("a_key", "value")
+
+        attrs = storage.list_all_attrs()
+        assert list(attrs.keys()) == expected_keys
+        assert attrs["a_key"] == "value"
+        assert attrs["z_key"] == {"nested": [1, 2]}
+        assert attrs["array_chunk_size_in_block"] == {"BLOCK": 2}
+        assert attrs["array_shape_in_block"] == {"BLOCK": [3, 4]}
+        assert attrs["array_dtype_in_block"] == {"BLOCK": np.dtype(np.float32).str}
+
+        attrs["injected"] = True
+        attrs["z_key"]["nested"].append(3)
+        assert storage.get_attr("z_key") == {"nested": [1, 2]}
+        assert "injected" not in storage.list_all_attrs()
+
+        expected_attrs = storage.list_all_attrs()
+        storage.compress(zip_path, compression_level=0)
+
+    with sawnergy.ArrayStorage(local_path, "r") as storage:
+        reopened = storage.list_all_attrs()
+        assert list(reopened.keys()) == expected_keys
+        assert reopened == expected_attrs
+
+    with sawnergy.ArrayStorage(zip_path, "r") as archive:
+        archived = archive.list_all_attrs()
+        assert list(archived.keys()) == expected_keys
+        assert archived == expected_attrs
+        archived["z_key"]["nested"].append(99)
+        assert archive.list_all_attrs()["z_key"] == {"nested": [1, 2]}
+
+
+def test_list_all_attrs_on_empty_readonly_store(tmp_path):
+    empty_path = tmp_path / "empty_group.zarr"
+    with sawnergy_util.LocalStore(empty_path) as store:
+        sawnergy_util.zarr.group(store=store)
+
+    with sawnergy_util.ArrayStorage(empty_path, "r") as storage:
+        assert storage.list_all_attrs() == {}
+        assert dict(storage.root.attrs) == {}

@@ -855,9 +855,67 @@ viz.build_frame(1, show=True)
 ---
 
 ### Utilities
-- `ArrayStorage`: thin wrapper over Zarr v3 groups backed by a `.zarr` directory or read-only `.zip`. Handles per-block chunk metadata, JSON-safe attrs, block iteration, and compression via `compress(into=..., compression_level)` or context-managed `compress_and_cleanup(output_pth, compression_level)`.
-  - `write` appends along axis 0; `read` and `block_iter` return NumPy arrays (copies). Default chunk length when unset is 10 with a warning.
-  - Root attrs always include `array_chunk_size_in_block`, `array_shape_in_block`, and `array_dtype_in_block`.
+
+#### `ArrayStorage`
+
+`ArrayStorage` is a thin wrapper over a single root Zarr v3 group backed by either a local `.zarr` directory (`LocalStore`) or a read-only `.zip` archive (`ZipStore`). It can be imported directly from the package root or from `sawnergy.sawnergy_util`:
+
+```python
+from sawnergy import ArrayStorage  # alias of sawnergy.sawnergy_util.ArrayStorage
+```
+
+Each named "block" is a Zarr array with shape `(N, *item_shape)` where axis 0 is append-only (commonly 3D in SAWNERGY archives, e.g., `(T, N, N)` for RIN matrices or `(T, N, D)` for embeddings, though any N-dimensional item shape is supported). Per-block metadata is stored in three root attributes: `array_chunk_size_in_block`, `array_shape_in_block`, and `array_dtype_in_block`.
+
+**Backends and open modes (`ArrayStorage(pth, mode)`)**
+- Exact lowercase `.zip` suffix opens a read-only `ZipStore` (`mode` must be `"r"`).
+- Any other suffix is replaced with `.zarr` and opens a `LocalStore`.
+- Supported modes: `"r"` (existing, read-only; never initializes metadata), `"r+"` (existing, writable), `"a"` (open or create), `"w"` (create/replace), `"w-"` (create, fail if data exists).
+
+**Public methods**
+- `close()` / context manager (`with ArrayStorage(...) as store:`): closes the underlying store on a best-effort basis; closing errors are logged and suppressed so body exceptions are preserved.
+- `list_blocks() -> list[str]`: returns sorted names of immediate Zarr arrays in the root group (does not recurse into subgroups).
+- `write(these_arrays, to_block_named, *, arrays_per_chunk=None)`: validates and appends a homogeneous batch of N-D items (shape `(k, *item_shape)`) along axis 0. Default `arrays_per_chunk` for a new block is `10` with a `RuntimeWarning`. Empty input is a no-op after read-only validation.
+- `read(from_block_named, ids=None) -> np.ndarray`: reads items along axis 0 from an N-D block as a detached NumPy copy in its stored dtype. Trailing dimensions are always preserved:
+  - `None`: entire block `(N, *item_shape)`
+  - `int`: single item, dropping axis 0 -> `(*item_shape,)`
+  - `slice`: range along axis 0 -> `(k, *item_shape)`
+  - `tuple[int]` (or 1-D integer sequence/array): orthogonal selection preserving order -> `(k, *item_shape)`
+- `block_iter(from_block_named, *, step=1) -> Iterator[np.ndarray]`: yields consecutive detached NumPy chunks of shape `(m, *item_shape)` (`m <= step`) along axis 0. Raises `ValueError` for non-positive `step`; yields nothing for empty blocks and a single scalar array for 0-D arrays.
+- `delete_block(named)`: deletes an existing block and removes its entries from all three metadata maps (`array_chunk_size_in_block`, `array_shape_in_block`, `array_dtype_in_block`).
+- `add_attr(key, val)`: attaches or replaces a root attribute after top-level coercion (NumPy scalars -> `.item()`, NumPy arrays -> `.tolist()`, `set`/`tuple` -> `list`, `date`/`datetime` -> ISO 8601 string). Nested non-JSON values raise `TypeError`.
+- `get_attr(key)`: returns the stored JSON-compatible root attribute value; raises `KeyError` if missing.
+- `list_all_attrs() -> dict[str, Any]`: returns a detached deep copy of all root group attributes (user attributes and internal metadata maps) sorted alphabetically by key. Safe to use in read-only mode on `.zip` archives.
+- `compress(into=None, *, compression_level) -> str`: streams a local store chunk-by-chunk into a temporary sibling `.zip` using Blosc Zstd (`compression_level` in `0`–`9`; `0` still uses a Blosc container), then atomically replaces the destination. Returns the existing path unchanged if already a `ZipStore`.
+- `ArrayStorage.compress_and_cleanup(output_pth, compression_level)`: classmethod context manager that yields a temporary writable `.zarr` store, compresses it to `output_pth` only if the body succeeds, and always closes and attempts to delete the temporary directory.
+
+**Example: inspecting an existing archive**
+
+```python
+from sawnergy import ArrayStorage
+
+with ArrayStorage("RIN_demo.zip", "r") as store:
+    print("Blocks:", store.list_blocks())
+    print("Attrs:", store.list_all_attrs())
+
+    # Full 3D block: (T, N, N)
+    first_item = store.read("ATTRACTIVE_transitions", 0)  # shape (N, N)
+    for chunk in store.block_iter("ATTRACTIVE_transitions", step=5):
+        print(chunk.shape)  # (<=5, N, N)
+```
+
+**Example: creating and publishing a compressed archive**
+
+```python
+import numpy as np
+from sawnergy import ArrayStorage
+
+with ArrayStorage.compress_and_cleanup("demo_archive.zip", compression_level=3) as store:
+    batch = np.zeros((4, 3, 3), dtype=np.float32)
+    store.write(batch, to_block_named="MATRIX", arrays_per_chunk=2)
+    store.add_attr("description", "Synthetic 3D matrices")
+```
+
+#### `logging_util`
 - `logging_util.configure_logging(logs_dir, file_level=logging.WARNING, console_level=logging.WARNING, force=False)` installs a timed rotating file handler plus console handler. When `force=True`, existing root handlers are removed first.
 
 ---
