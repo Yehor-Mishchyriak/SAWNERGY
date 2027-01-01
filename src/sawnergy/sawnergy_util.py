@@ -613,7 +613,9 @@ class ArrayStorage:
             (case-insensitive), that exact file is created/overwritten. If a
             directory, the zip is created there with ``<store>.zip``. If
             ``None``, uses ``<store>.zip`` next to the local store. Parent
-            directories for explicit destinations are created as needed.
+            directories for explicit destinations are created as needed. Use a
+            lowercase ``.zip`` suffix if you plan to reopen the archive with
+            ``ArrayStorage``.
           compression_level: Blosc compression level (integer, ``0``–``9``).
             ``0`` disables compression (still writes within a Blosc container);
             higher values trade write speed for smaller archives.
